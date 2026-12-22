@@ -74,6 +74,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lean_modules_and_build_files_use_the_lean_icon() {
+        for name in ["Main.lean", "lakefile.lean"] {
+            let url = Url::parse(&format!("file:///project/{name}")).unwrap();
+            let doc = Document::new(&url, Path::new("/project"), None);
+            assert_eq!(get_language(&doc), "lean");
+        }
+    }
+
+    #[test]
     fn test_unicode_perl() {
         let url = Url::parse("file:///home/user/project/file.php").unwrap();
         let workspace_root = Path::new("/home/user/project");

@@ -408,5 +408,6 @@
   "regex:\\.mojo$": "mojo",
   ".🔥": "mojo",
   ".zs": "zs",
+  ".lean": "lean",
   ".slint": "slint"
 }
