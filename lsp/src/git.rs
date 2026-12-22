@@ -48,6 +48,18 @@ fn get_main_remote_url(
 }
 
 fn transform_url(mut url: String, overrides: &HashMap<String, String>) -> String {
+    // In an SSH or Git URI, the port belongs to the transport. It is
+    // neither part of the repository path nor the web server's port.
+    if url.starts_with("ssh://") || url.starts_with("git://") {
+        if let Ok(remote) = tower_lsp::lsp_types::Url::parse(&url) {
+            if let Some(host) = remote.host_str() {
+                let host = overrides.get(host).map_or(host, String::as_str);
+                let path = strip_git_suffix(remote.path());
+                return format!("https://{host}{path}");
+            }
+        }
+    }
+
     for (from, to) in overrides {
         url = url.replace(&format!("://{from}/"), &format!("://{to}/"));
         url = url.replace(&format!("://{from}:"), &format!("://{to}:"));
@@ -67,12 +79,7 @@ fn transform_url(mut url: String, overrides: &HashMap<String, String>) -> String
         return url;
     }
 
-    if url.starts_with("ssh://") {
-        url = url.replace("ssh://", "");
-    } else if url.starts_with("git://") {
-        url = url.replace("git://", "");
-    }
-
+    // The scp-style form uses the colon to introduce the path.
     if let Some((_, rest)) = url.split_once('@') {
         url = rest.to_string();
     }
@@ -85,14 +92,18 @@ fn transform_url(mut url: String, overrides: &HashMap<String, String>) -> String
         url = format!("{domain}/{path}");
     }
 
-    if Path::new(&url)
+    format!("https://{}", strip_git_suffix(&url))
+}
+
+fn strip_git_suffix(path: &str) -> &str {
+    if Path::new(path)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("git"))
     {
-        url = url[..url.len() - 4].to_string();
+        &path[..path.len() - 4]
+    } else {
+        path
     }
-
-    format!("https://{url}")
 }
 
 pub fn get_current_branch(path: &str) -> Option<String> {
@@ -177,5 +188,47 @@ mod tests {
         let input = "git@github-b:user/repo.git".to_string();
         let result = super::transform_url(input, &overrides);
         assert_eq!(result, "https://github.com/user/repo");
+    }
+
+    #[test]
+    fn transport_ports_do_not_become_path_segments() {
+        let overrides = HashMap::from([("forge".to_owned(), "forge.example".to_owned())]);
+        for remote in [
+            "ssh://git@forge:2222/group/nested/project.git",
+            "ssh://forge:22/group/nested/project.git",
+            "git://forge:9418/group/nested/project.git",
+            "git@forge:group/nested/project.git",
+        ] {
+            assert_eq!(
+                transform_url(remote.to_string(), &overrides),
+                "https://forge.example/group/nested/project",
+                "{remote}",
+            );
+        }
+    }
+
+    #[test]
+    fn preserve_path_punctuation_and_web_ports() {
+        let overrides = HashMap::new();
+        for (remote, expected) in [
+            (
+                "ssh://git@forge.example/team/a@b.git",
+                "https://forge.example/team/a@b",
+            ),
+            (
+                "ssh://[2001:db8::1]:2222/team/repo.git",
+                "https://[2001:db8::1]/team/repo",
+            ),
+            (
+                "https://forge.example:8443/team/repo",
+                "https://forge.example:8443/team/repo",
+            ),
+            (
+                "git@forge.example:2222/project.git",
+                "https://forge.example/2222/project",
+            ),
+        ] {
+            assert_eq!(transform_url(remote.to_string(), &overrides), expected);
+        }
     }
 }
