@@ -17,52 +17,52 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>
  */
 
-use regex::RegexBuilder;
-use serde_json::from_str;
+use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 use crate::Document;
 
-static LANGUAGE_MAP: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| {
-    let data = include_str!("../../assets/languages.json");
-    let data: HashMap<String, String> = from_str(data).unwrap();
-    Mutex::new(data)
-});
+static LANGUAGE_MAP: LazyLock<HashMap<String, String>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("../../assets/languages.json")).unwrap());
+
+// Activity rendering and placeholder expansion can both ask for the same
+// language. Build each expression only once, outside the update path.
+static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> =
+    LazyLock::new(|| compile_patterns(&LANGUAGE_MAP));
+
+fn compile_patterns(map: &HashMap<String, String>) -> Vec<(Regex, &str)> {
+    map.iter()
+        .filter_map(|(key, language)| {
+            let pattern = key.strip_prefix("regex:")?;
+            let regex = RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .build()
+                .ok()?;
+            Some((regex, language.as_str()))
+        })
+        .collect()
+}
 
 pub fn get_language(document: &Document) -> String {
-    let map = LANGUAGE_MAP.lock().unwrap();
-
     let filename = document
         .get_filename()
         .unwrap_or_else(|_| "unknown".to_string());
+    if let Some(language) = LANGUAGE_MAP.get(&filename) {
+        return language.clone();
+    }
+
     let extension = format!(".{}", document.get_extension());
-
-    if let Some(s) = map.get(&filename) {
-        return s.clone();
-    }
-
-    for (pattern, language) in map.iter() {
-        let pattern = pattern.strip_prefix("regex:");
-        if pattern.is_none() {
-            continue;
-        }
-
-        if let Ok(re) = RegexBuilder::new(pattern.unwrap())
-            .case_insensitive(true)
-            .build()
-        {
-            if re.is_match(&filename) || re.is_match(&extension) {
-                return language.clone();
-            }
+    for (regex, language) in PATTERNS.iter() {
+        if regex.is_match(&filename) || regex.is_match(&extension) {
+            return (*language).to_owned();
         }
     }
 
-    if let Some(s) = map.get(&extension) {
-        return s.clone();
-    }
-
-    String::from("text")
+    LANGUAGE_MAP
+        .get(&extension)
+        .cloned()
+        .unwrap_or_else(|| "text".to_owned())
 }
 
 #[cfg(test)]
@@ -81,5 +81,35 @@ mod tests {
         let document = Document::new(&url, workspace_root, None);
         let lang = get_language(&document);
         assert_eq!(lang, "php");
+    }
+
+    #[test]
+    fn repeated_lookups_preserve_config_rules_and_extension_fallbacks() {
+        for _ in 0..2 {
+            for (file, expected) in [
+                ("main.rs", "rust"),
+                ("vite.config.ts", "viteconfig"),
+                ("Dockerfile", "docker"),
+                ("file.PY", "python"),
+                ("file.unknownextension", "text"),
+            ] {
+                let url = Url::parse(&format!("file:///home/user/project/{file}")).unwrap();
+                let doc = Document::new(&url, Path::new("/home/user/project"), None);
+                assert_eq!(get_language(&doc), expected, "{file}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_patterns_do_not_disable_other_rules() {
+        let map = HashMap::from([
+            ("regex:(?!unsupported)".to_owned(), "ignored".to_owned()),
+            ("regex:^dockerfile$".to_owned(), "docker".to_owned()),
+            (".rs".to_owned(), "rust".to_owned()),
+        ]);
+        let patterns = compile_patterns(&map);
+        assert_eq!(patterns.len(), 1);
+        assert!(patterns[0].0.is_match("Dockerfile"));
+        assert_eq!(patterns[0].1, "docker");
     }
 }
