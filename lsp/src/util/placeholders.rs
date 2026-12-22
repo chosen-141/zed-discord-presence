@@ -23,20 +23,9 @@ use crate::{
     Document,
 };
 
-macro_rules! replace_with_capitalization {
-    ($text:expr, $($placeholder:expr => $value:expr),*) => {{
-        let mut result = $text.to_string();
-        $(
-            let capitalized = super::capitalize_first_letter($value);
-            let lowercase = $value.to_lowercase();
-
-            result = result.replace(concat!("{", $placeholder, "}"), $value)
-                           .replace(concat!("{", $placeholder, ":u}"), &capitalized)
-                           .replace(concat!("{", $placeholder, ":lo}"), &lowercase);
-        )*
-        result
-    }};
-}
+static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\{([a-z_]+)(?::(u|lo))?\}").expect("valid placeholder pattern")
+});
 
 pub struct Placeholders<'a> {
     filename: Option<String>,
@@ -142,20 +131,31 @@ impl<'a> Placeholders<'a> {
         let git_branch = self.git_branch.as_deref().unwrap_or("git_branch");
         let file_size = self.file_size.as_deref().unwrap_or("file_size");
 
-        replace_with_capitalization!(
-            text,
-            "filename" => filename,
-            "workspace" => self.workspace,
-            "language" => language,
-            "base_icons_url" => self.base_icons_url,
-            "relative_file_path" => relative_file_path,
-            "folder_and_file" => folder_and_file,
-            "directory_name" => directory_name,
-            "full_directory_name" => full_directory_name,
-            "line_number" => &line_number_str,
-            "git_branch" => git_branch,
-            "file_size" => file_size
-        )
+        // Match only the configured template. A replacement such as a
+        // filename containing "{workspace}" is literal text.
+        TOKEN
+            .replace_all(text, |captures: &regex::Captures<'_>| {
+                let value = match &captures[1] {
+                    "filename" => filename,
+                    "workspace" => self.workspace,
+                    "language" => language,
+                    "base_icons_url" => self.base_icons_url,
+                    "relative_file_path" => relative_file_path,
+                    "folder_and_file" => folder_and_file,
+                    "directory_name" => directory_name,
+                    "full_directory_name" => full_directory_name,
+                    "line_number" => &line_number_str,
+                    "git_branch" => git_branch,
+                    "file_size" => file_size,
+                    _ => return captures[0].to_owned(),
+                };
+                match captures.get(2).map(|m| m.as_str()) {
+                    Some("u") => super::capitalize_first_letter(value),
+                    Some("lo") => value.to_lowercase(),
+                    _ => value.to_owned(),
+                }
+            })
+            .into_owned()
     }
 }
 
@@ -194,5 +194,27 @@ mod tests {
 
         let result = placeholders.replace("Size: {file_size}");
         assert_eq!(result, "Size: 1.2 KB");
+    }
+
+    #[test]
+    fn template_values_are_literal_even_when_they_contain_placeholders() {
+        let config = Configuration::default();
+        let mut values = Placeholders::new(None, &config, "{git_branch}", Some("main".into()));
+        values.filename = Some("notes-{workspace}-{line_number}.rs".into());
+        assert_eq!(
+            values.replace("{filename} / {workspace} / {git_branch}"),
+            "notes-{workspace}-{line_number}.rs / {git_branch} / main"
+        );
+    }
+
+    #[test]
+    fn modifiers_only_apply_to_the_original_template() {
+        let config = Configuration::default();
+        let mut values = Placeholders::new(None, &config, "Example", None);
+        values.filename = Some("über-{workspace:lo}".into());
+        assert_eq!(
+            values.replace("{{filename:u}}{workspace:lo} {unknown} {filename:x} {unfinished"),
+            "{Über-{workspace:lo}}example {unknown} {filename:x} {unfinished"
+        );
     }
 }
