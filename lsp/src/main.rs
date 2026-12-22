@@ -17,6 +17,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>
  */
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::Arc;
@@ -25,13 +26,14 @@ use config::PresenceConfig;
 use document::Document;
 use git::get_repository_and_remote;
 use service::{AppState, PresenceService};
+use tokio::sync::Mutex;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::{
-    DidChangeTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentHighlight, DocumentHighlightParams, InitializeParams, InitializeResult,
-    InitializedParams, MessageType, SaveOptions, ServerCapabilities, ServerInfo,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentHighlight, DocumentHighlightParams, InitializeParams,
+    InitializeResult, InitializedParams, MessageType, SaveOptions, ServerCapabilities, ServerInfo,
     TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
-    TextDocumentSyncSaveOptions, WorkspaceServerCapabilities,
+    TextDocumentSyncSaveOptions, Url, WorkspaceServerCapabilities,
 };
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 use tracing::{debug, error, info, instrument, warn};
@@ -53,6 +55,9 @@ mod util;
 #[derive(Debug)]
 struct Backend {
     client: Client,
+    // Saves carry no position. Keep the most recent observation per open
+    // document, including changes waiting in the presence throttle.
+    lines: Mutex<HashMap<Url, u32>>,
     presence_service: Arc<PresenceService>,
     app_state: Arc<AppState>,
 }
@@ -67,12 +72,20 @@ impl Backend {
 
         Self {
             client,
+            lines: Mutex::default(),
             presence_service,
             app_state,
         }
     }
 
-    async fn on_change(&self, uri: &tower_lsp::lsp_types::Url, line_number: Option<u32>) {
+    async fn on_change(&self, uri: &Url, line_number: Option<u32>) {
+        if let Some(line) = line_number {
+            self.lines.lock().await.insert(uri.clone(), line);
+        }
+        self.send_presence(uri, line_number).await;
+    }
+
+    async fn send_presence(&self, uri: &Url, line_number: Option<u32>) {
         debug!("Document changed");
         // Only reached from user-driven events (open, change, save, cursor
         // highlight), so it is safe to claim here.
@@ -261,6 +274,7 @@ impl LanguageServer for Backend {
     #[instrument(skip(self, params))]
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         debug!("Document opened: {}", params.text_document.uri);
+        self.lines.lock().await.remove(&params.text_document.uri);
         self.on_change(&params.text_document.uri, None).await;
     }
 
@@ -279,8 +293,14 @@ impl LanguageServer for Backend {
 
     #[instrument(skip(self, params))]
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        debug!("Document saved: {}", params.text_document.uri);
-        self.on_change(&params.text_document.uri, None).await;
+        let uri = &params.text_document.uri;
+        debug!("Document saved: {}", uri);
+        let line = self.lines.lock().await.get(uri).copied();
+        self.send_presence(uri, line).await;
+    }
+
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        self.lines.lock().await.remove(&params.text_document.uri);
     }
 
     #[instrument(skip(self, params))]
@@ -297,6 +317,61 @@ impl LanguageServer for Backend {
             .await;
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    use tower_lsp::lsp_types::TextDocumentIdentifier;
+
+    async fn save(backend: &Backend, uri: &Url) -> Option<u32> {
+        backend
+            .did_save(DidSaveTextDocumentParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+                text: None,
+            })
+            .await;
+        tokio::time::sleep(
+            PresenceConfig::default().update_throttle + std::time::Duration::from_secs(1),
+        )
+        .await;
+        let doc = backend.app_state.last_document.lock().await;
+        let doc = doc.as_ref().unwrap();
+        assert_eq!(
+            doc.get_filename().unwrap(),
+            uri.path_segments().unwrap().next_back().unwrap()
+        );
+        doc.get_line_number()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn save_preserves_the_latest_line_even_during_throttle() {
+        let (service, _socket) = LspService::new(Backend::new);
+        let backend = service.inner();
+        let uri = Url::from_file_path(std::env::temp_dir().join("project.rs")).unwrap();
+        backend.on_change(&uri, Some(3)).await;
+        backend.on_change(&uri, Some(41)).await;
+        assert_eq!(save(backend, &uri).await, Some(41));
+        assert_eq!(save(backend, &uri).await, Some(41));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saved_lines_are_scoped_to_the_open_document() {
+        let (service, _socket) = LspService::new(Backend::new);
+        let backend = service.inner();
+        let root = std::env::temp_dir();
+        let first = Url::from_file_path(root.join("a/main.rs")).unwrap();
+        let second = Url::from_file_path(root.join("b/main.rs")).unwrap();
+        backend.on_change(&first, Some(17)).await;
+        assert_eq!(save(backend, &second).await, None);
+        assert_eq!(save(backend, &first).await, Some(17));
+        backend
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier::new(first.clone()),
+            })
+            .await;
+        assert_eq!(save(backend, &first).await, None);
     }
 }
 
