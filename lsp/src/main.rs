@@ -100,26 +100,19 @@ impl Backend {
         }
     }
 
-    fn resolve_workspace_path(params: &InitializeParams) -> PathBuf {
-        if let Some(folders) = &params.workspace_folders {
-            if let Some(first_folder) = folders.first() {
-                if let Ok(path) = first_folder.uri.to_file_path() {
-                    debug!("Using workspace folder: {}", path.display());
-                    return path;
-                }
-            }
-        }
-
-        let root_uri = params.root_uri.as_ref().expect(
-            "Failed to get workspace path - neither workspace_folders nor root_uri is present",
-        );
-
-        if let Ok(path) = root_uri.to_file_path() {
-            debug!("Using root URI: {}", path.display());
-            return path;
-        }
-
-        panic!("Failed to resolve workspace path from URI")
+    fn resolve_workspace_path(params: &InitializeParams) -> Result<PathBuf> {
+        params
+            .workspace_folders
+            .iter()
+            .flatten()
+            .map(|folder| &folder.uri)
+            .chain(params.root_uri.as_ref())
+            .find_map(|uri| uri.to_file_path().ok())
+            .ok_or_else(|| {
+                tower_lsp::jsonrpc::Error::invalid_params(
+                    "Discord Presence needs a local workspace folder or file root URI",
+                )
+            })
     }
 
     async fn setup_git_info(&self, workspace_path: &Path) {
@@ -160,7 +153,7 @@ impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         info!("Initializing Discord Presence LSP");
 
-        let workspace_path = Self::resolve_workspace_path(&params);
+        let workspace_path = Self::resolve_workspace_path(&params)?;
         info!("Workspace path: {}", workspace_path.display());
 
         {
@@ -319,4 +312,56 @@ async fn main() {
     Server::new(stdin, stdout, socket).serve(service).await;
 
     info!("Discord Presence LSP server stopped");
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use tower_lsp::lsp_types::{Url, WorkspaceFolder};
+
+    fn folder(uri: Url) -> WorkspaceFolder {
+        WorkspaceFolder {
+            uri,
+            name: "workspace".into(),
+        }
+    }
+
+    #[test]
+    fn use_the_first_local_folder_before_the_root_uri() {
+        let temp = std::env::temp_dir();
+        let local = temp.join("local folder");
+        let params = InitializeParams {
+            workspace_folders: Some(vec![
+                folder(Url::parse("untitled:buffer").unwrap()),
+                folder(Url::from_directory_path(&local).unwrap()),
+            ]),
+            root_uri: Some(Url::from_directory_path(temp.join("fallback")).unwrap()),
+            ..InitializeParams::default()
+        };
+        assert_eq!(Backend::resolve_workspace_path(&params).unwrap(), local);
+    }
+
+    #[test]
+    fn root_uri_is_still_a_fallback_for_virtual_folders() {
+        let path = std::env::temp_dir().join("project");
+        let params = InitializeParams {
+            workspace_folders: Some(vec![folder(Url::parse("untitled:buffer").unwrap())]),
+            root_uri: Some(Url::from_directory_path(&path).unwrap()),
+            ..InitializeParams::default()
+        };
+        assert_eq!(Backend::resolve_workspace_path(&params).unwrap(), path);
+    }
+
+    #[test]
+    fn missing_and_virtual_roots_do_not_panic() {
+        for uri in [None, Some(Url::parse("untitled:buffer").unwrap())] {
+            let params = InitializeParams {
+                workspace_folders: Some(Vec::new()),
+                root_uri: uri,
+                ..InitializeParams::default()
+            };
+            let error = Backend::resolve_workspace_path(&params).unwrap_err();
+            assert_eq!(error.code, tower_lsp::jsonrpc::ErrorCode::InvalidParams);
+        }
+    }
 }
