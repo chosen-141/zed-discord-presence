@@ -70,12 +70,25 @@ impl ActivityManager {
     pub fn build_idle_activity_fields(
         doc: Option<&Document>,
         config: &Configuration,
-        workspace: &str,
+        workspace: &crate::service::WorkspaceService,
         git_branch: Option<String>,
-    ) -> ActivityFields {
-        let placeholders = Placeholders::new(doc, config, workspace, git_branch);
-
-        ActivityFields::from(&config.idle.activity).resolve_placeholders(&placeholders)
+        remote: Option<String>,
+    ) -> (ActivityFields, Option<String>) {
+        // Idle has its own templates, but visibility follows the same
+        // workspace match as the active presence.
+        let mut placeholders = Placeholders::new(doc, config, workspace.name(), git_branch);
+        let mut git_enabled = config.git_integration;
+        if let Some(ov) =
+            config.find_workspace_override(workspace.path().unwrap_or(""), remote.as_deref())
+        {
+            if let Some(hide) = &ov.hide {
+                placeholders = placeholders.with_hidden_fields(hide);
+            }
+            git_enabled = ov.effective_git_integration(git_enabled);
+        }
+        let fields =
+            ActivityFields::from(&config.idle.activity).resolve_placeholders(&placeholders);
+        (fields, remote.filter(|_| git_enabled))
     }
 }
 
@@ -97,4 +110,56 @@ fn apply_override_fields(fields: &mut ActivityFields, ov: &WorkspaceOverride) {
     apply!(large_text);
     apply!(small_image);
     apply!(small_text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use tower_lsp::lsp_types::Url;
+
+    #[test]
+    fn idle_templates_respect_workspace_visibility() {
+        let mut config = Configuration::default();
+        config.update(Some(serde_json::json!({
+            "git_integration": true,
+            "overrides": [{
+                "match": {"paths": ["work"], "repo_names": ["sample"]},
+                "state": "editing",
+                "hide": {"filename": true, "file_path": true, "line_number": true, "repo_name": true}
+            }]
+        }))).unwrap();
+        config.idle.activity.state =
+            Some("Idle {workspace} [{filename}] [{directory_name}] [{line_number}]".into());
+        let mut workspace = crate::service::WorkspaceService::new();
+        workspace.set_workspace(Path::new("work/project")).unwrap();
+        let url = Url::parse("file:///src/file.rs").unwrap();
+        let doc = Document::new(&url, Path::new("work/project"), Some(4));
+        let remote = "https://example.org/org/sample".to_string();
+        let (fields, button) = ActivityManager::build_idle_activity_fields(
+            Some(&doc),
+            &config,
+            &workspace,
+            None,
+            Some(remote.clone()),
+        );
+        assert!(button.is_none());
+        assert_eq!(fields.state.as_deref(), Some("Idle project [] [] []"));
+
+        workspace
+            .set_workspace(Path::new("personal/project"))
+            .unwrap();
+        let (fields, button) = ActivityManager::build_idle_activity_fields(
+            Some(&doc),
+            &config,
+            &workspace,
+            None,
+            Some(remote.clone()),
+        );
+        assert_eq!(button, Some(remote));
+        assert_eq!(
+            fields.state.as_deref(),
+            Some("Idle project [file.rs] [src] [5]")
+        );
+    }
 }

@@ -237,10 +237,6 @@ impl PresenceService {
         // Reset idle timeout if document changed. The shared manager aborts the
         // previous timer, so only the most recent update can trigger the idle action.
         if doc.is_some() {
-            let workspace_name = {
-                let workspace = state.workspace.lock().await;
-                workspace.name().to_string()
-            };
             idle_manager
                 .reset_timeout(
                     Arc::clone(&state.discord),
@@ -248,7 +244,7 @@ impl PresenceService {
                     Arc::clone(&state.git_remote_url),
                     Arc::clone(&state.git_branch),
                     Arc::clone(&state.last_document),
-                    workspace_name,
+                    Arc::clone(&state.workspace),
                 )
                 .await;
         }

@@ -32,7 +32,7 @@ use crate::{
     config::{Configuration, IdleAction},
     discord::Discord,
     document::Document,
-    service::PresenceOwner,
+    service::{PresenceOwner, WorkspaceService},
 };
 
 #[derive(Debug)]
@@ -66,7 +66,7 @@ impl IdleManager {
         git_remote_url: Arc<Mutex<Option<String>>>,
         git_branch: Arc<Mutex<Option<String>>>,
         last_document: Arc<Mutex<Option<Document>>>,
-        workspace: String,
+        workspace: Arc<Mutex<WorkspaceService>>,
     ) {
         if self.shutting_down.load(Ordering::SeqCst) {
             debug!("Skipping idle timeout reset while shutdown is in progress");
@@ -122,22 +122,18 @@ impl IdleManager {
                         "Idle action: sending the idle activity (pid {})",
                         std::process::id()
                     );
-                    let doc = last_document.lock().await;
-                    let doc = doc.as_ref();
-
                     let branch = git_branch.lock().await.clone();
-                    let activity_fields = ActivityManager::build_idle_activity_fields(
-                        doc,
-                        &config_guard,
-                        &workspace,
-                        branch,
-                    );
-
-                    let git_url = if config_guard.git_integration {
-                        let git_guard = git_remote_url.lock().await;
-                        git_guard.clone()
-                    } else {
-                        None
+                    let remote = git_remote_url.lock().await.clone();
+                    let (activity_fields, git_url) = {
+                        let doc = last_document.lock().await;
+                        let workspace = workspace.lock().await;
+                        ActivityManager::build_idle_activity_fields(
+                            doc.as_ref(),
+                            &config_guard,
+                            &workspace,
+                            branch,
+                            remote,
+                        )
                     };
 
                     if let Err(error) = discord_guard
@@ -180,7 +176,7 @@ mod tests {
                 Arc::clone(&state.git_remote_url),
                 Arc::clone(&state.git_branch),
                 Arc::clone(&state.last_document),
-                "workspace".to_string(),
+                Arc::clone(&state.workspace),
             )
             .await;
 
@@ -206,7 +202,7 @@ mod tests {
                 Arc::clone(&state.git_remote_url),
                 Arc::clone(&state.git_branch),
                 Arc::clone(&state.last_document),
-                "workspace".to_string(),
+                Arc::clone(&state.workspace),
             )
             .await;
 
@@ -233,7 +229,7 @@ mod tests {
                 Arc::clone(&state.git_remote_url),
                 Arc::clone(&state.git_branch),
                 Arc::clone(&state.last_document),
-                "workspace".to_string(),
+                Arc::clone(&state.workspace),
             )
             .await;
         tokio::time::sleep(Duration::from_secs(2)).await;
